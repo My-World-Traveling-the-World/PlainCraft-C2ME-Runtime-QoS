@@ -18,6 +18,7 @@ CHUNKY_VERSION = '0.7.16-local'
 NESTED_BASE = "META-INF/jars/c2me-fabric-base-mc1.21.1-0.4.0-alpha.0.27-all.jar"
 NESTED_NOTICK = "META-INF/jars/c2me-fabric-notickvd-mc1.21.1-0.4.0-alpha.0.27.jar"
 NESTED_CHUNK_SYSTEM = "META-INF/jars/c2me-fabric-rewrites-chunk-system-mc1.21.1-0.4.0-alpha.0.27.jar"
+NESTED_NATIVES_MATH = "META-INF/jars/c2me-fabric-opts-natives-math-mc1.21.1-0.4.0-alpha.0.27.jar"
 NESTED_RXJAVA = "META-INF/jars/rxjava-3.1.12.jar"
 NESTED_REACTIVE_STREAMS = "META-INF/jars/reactive-streams-1.0.4.jar"
 WORKER_CLASS = "com/ishland/flowsched/executor/WorkerThread.class"
@@ -29,6 +30,8 @@ FEATURE_CYCLE_FALLBACK_CLASS = "local/plaincraftc2meqos/FeatureOrderCycleFallbac
 VANILLA_WORLDGEN_DELEGATE_CLASS = (
     "com/ishland/c2me/rewrites/chunksystem/common/statuses/VanillaWorldGenerationDelegate.class"
 )
+# 原生数学加速的 ISA 选择器。0.3.6 起强制夹紧到 AVX2（见 C2meNativesMathClassPatch）。
+NATIVE_LOADER_CLASS = "com/ishland/c2me/opts/natives_math/common/NativeLoader.class"
 EARLY_MIXIN_CONFIG = "plaincraft-c2me-runtime-limiter.mixins.json"
 
 
@@ -97,6 +100,7 @@ def compile_sources(
         project / "src/patch/java/C2meGlobalExecutorClassPatch.java",
         project / "src/patch/java/C2meNoTickClassPatch.java",
         project / "src/patch/java/C2meFeatureCycleClassPatch.java",
+        project / "src/patch/java/C2meNativesMathClassPatch.java",
     ]
     run([
         str(javac), "--release", "21", "-encoding", "UTF-8", "-proc:none",
@@ -155,6 +159,11 @@ def patch_c2me(
             if FEATURE_CYCLE_FALLBACK_CLASS in names:
                 raise RuntimeError("C2ME feature cycle fallback is already present")
             delegate_bytes = chunk_system.read(VANILLA_WORLDGEN_DELEGATE_CLASS)
+        with zipfile.ZipFile(io.BytesIO(outer.read(NESTED_NATIVES_MATH))) as natives_math:
+            names = {entry.filename for entry in natives_math.infolist()}
+            if NATIVE_LOADER_CLASS not in names:
+                raise RuntimeError("C2ME natives-math NativeLoader class is missing")
+            native_loader_bytes = natives_math.read(NATIVE_LOADER_CLASS)
         with zipfile.ZipFile(io.BytesIO(notick_bytes)) as notick:
             names = {entry.filename for entry in notick.infolist()}
             if NO_TICK_CLASS not in names:
@@ -169,10 +178,13 @@ def patch_c2me(
         no_tick_output = build / "PlayerNoTickLoader-output.class"
         delegate_input = build / "VanillaWorldGenerationDelegate-input.class"
         delegate_output = build / "VanillaWorldGenerationDelegate-output.class"
+        native_loader_input = build / "NativeLoader-input.class"
+        native_loader_output = build / "NativeLoader-output.class"
         worker_input.write_bytes(worker_bytes)
         global_executors_input.write_bytes(global_executors_bytes)
         no_tick_input.write_bytes(no_tick_bytes)
         delegate_input.write_bytes(delegate_bytes)
+        native_loader_input.write_bytes(native_loader_bytes)
         run([
             str(java), "-Xverify:all", "-classpath",
             os.pathsep.join((str(patch_classes), str(asm), str(asm_tree))),
@@ -193,6 +205,12 @@ def patch_c2me(
             str(java), "-Xverify:all", "-classpath",
             os.pathsep.join((str(patch_classes), str(asm), str(asm_tree))),
             "C2meFeatureCycleClassPatch", str(delegate_input), str(delegate_output),
+        ])
+        run([
+            str(java), "-Xverify:all", "-classpath",
+            os.pathsep.join((str(patch_classes), str(asm), str(asm_tree))),
+            "C2meNativesMathClassPatch",
+            str(native_loader_input), str(native_loader_output),
         ])
         patched_nested = rewrite_zip(
             nested_bytes,
@@ -215,6 +233,11 @@ def patch_c2me(
             {VANILLA_WORLDGEN_DELEGATE_CLASS: delegate_output.read_bytes()},
             {FEATURE_CYCLE_FALLBACK_CLASS: (main_classes / FEATURE_CYCLE_FALLBACK_CLASS).read_bytes()},
         )
+        patched_natives_math = rewrite_zip(
+            outer.read(NESTED_NATIVES_MATH),
+            {NATIVE_LOADER_CLASS: native_loader_output.read_bytes()},
+            {},
+        )
         outer_bytes = base.read_bytes()
     patched_outer = rewrite_zip(
         outer_bytes,
@@ -222,6 +245,7 @@ def patch_c2me(
             NESTED_BASE: patched_nested,
             NESTED_NOTICK: patched_notick,
             NESTED_CHUNK_SYSTEM: patched_chunk_system,
+            NESTED_NATIVES_MATH: patched_natives_math,
         },
         {},
     )
@@ -256,6 +280,7 @@ def verify(c2me: Path, chunky: Path | None = None) -> None:
         nested_bytes = outer.read(NESTED_BASE)
         notick_bytes = outer.read(NESTED_NOTICK)
         chunk_system_bytes = outer.read(NESTED_CHUNK_SYSTEM)
+        natives_math_bytes = outer.read(NESTED_NATIVES_MATH)
     with zipfile.ZipFile(io.BytesIO(nested_bytes)) as nested:
         names = [entry.filename for entry in nested.infolist()]
         if (names.count(WORKER_CLASS) != 1
@@ -286,6 +311,15 @@ def verify(c2me: Path, chunky: Path | None = None) -> None:
             raise RuntimeError(
                 "VanillaWorldGenerationDelegate must reference feature cycle fallback exactly once, "
                 f"found {fallback_references}")
+    with zipfile.ZipFile(io.BytesIO(natives_math_bytes)) as natives_math:
+        names = [entry.filename for entry in natives_math.infolist()]
+        if names.count(NATIVE_LOADER_CLASS) != 1:
+            raise RuntimeError("Patched C2ME natives-math JAR entries are invalid")
+        native_loader = natives_math.read(NATIVE_LOADER_CLASS)
+        # 夹紧逻辑必须真的写进去了：补丁在 native 取 ISA 索引之后插入了
+        # Math.min(index, AVX2) —— 因此 NativeLoader 常量池里应出现 java/lang/Math。
+        if b"java/lang/Math" not in native_loader:
+            raise RuntimeError("NativeLoader was not patched with the AVX2 ISA clamp")
     if chunky is not None:
         with zipfile.ZipFile(chunky) as archive:
             metadata = json.loads(archive.read("fabric.mod.json"))
@@ -365,6 +399,7 @@ def main() -> None:
         "directWorkerPatch": True,
         "directGlobalExecutorPatch": True,
         "directNoTickPatch": True,
+        "directNativesMathIsaClamp": "native ISA index clamped to AVX2 (index <= 4)",
         "featureOrderCycleFallback": "only FEATURES errors containing Feature order cycle found",
     }
     (build / "build-report.json").write_text(

@@ -18,18 +18,56 @@ public final class RuntimeLimiter {
     private static final int PROFILE_HYPERSPEED = 1;
     private static final int PROFILE_CHUNKY = 2;
     private static final int PROFILE_TELEPORT = 3;
-    private static final int NORMAL_INITIAL_WORKERS = 4;
-    private static final int NORMAL_PRESSURE_FLOOR = 2;
-    private static final int NORMAL_RAMP_STEP = 1;
-    private static final long NORMAL_ADAPT_REFRESH_NANOS = 2_000_000_000L;
-    private static final double NORMAL_RAMP_CPU_THRESHOLD = 0.65D;
-    private static final double NORMAL_RAMP_HEAP_THRESHOLD = 0.70D;
-    private static final double NORMAL_SOFT_PRESSURE_CPU = 0.80D;
-    private static final double NORMAL_SOFT_PRESSURE_HEAP = 0.80D;
-    private static final double NORMAL_HARD_PRESSURE_CPU = 0.92D;
-    private static final double NORMAL_HARD_PRESSURE_HEAP = 0.90D;
+    // 0.3.4：NORMAL 档位（玩家正常跑图/游玩）从"试探式慢爬"改为"直接给足"。
+    //
+    // 背景（2026-09-18 真机，用 javap + 直接反射调用实测）：
+    //   limitForProfile(pool=12) 实测 NORMAL -> 5、CHUNKY -> 12。
+    //   而 NORMAL 只有 5 的原因是这套自适应在【CPU 常年高位】的机器上必然卡死：
+    //     healthy 要求 cpu < 0.65 才允许 +1，softPressure 在 cpu >= 0.80 就 -1，
+    //   本机跑图期 CPU 稳定在 80~100%，于是"永远升不上去、还一路被减"，
+    //   起步值 4 就是它的上限，实际长期停在 2~5。
+    //   16 逻辑核里 11 个闲置，区块生成自然追不上玩家 → LOD 大片空白。
+    //
+    // 现在改为：起步就给 {#NORMAL_INITIAL_WORKERS}，只有在 CPU 接近打满时才回收，
+    // 且保底 {#NORMAL_PRESSURE_FLOOR}。CPU 高不再是"少给 worker"的理由 ——
+    // worker 太少正是任务排队、CPU 反而更满的原因（真实成因是任务堆积，
+    // 不是 worker 本身太多）。渲染线程的份额由 pool 大小（logical - reserve）
+    // 与 CHUNKY/TELEPORT 档位共同保证。
+    private static final int NORMAL_INITIAL_WORKERS = 8;
+    /** 保底并发：低于此值 runtime prewarm 队列清不完，会形成"压力→更慢→更压"的死循环。 */
+    private static final int NORMAL_PRESSURE_FLOOR = 5;
+    private static final int NORMAL_RAMP_STEP = 2;
+    private static final long NORMAL_ADAPT_REFRESH_NANOS = 1_000_000_000L;
+    /** CPU 低于此值才算"健康"、可以继续加 worker。 */
+    private static final double NORMAL_RAMP_CPU_THRESHOLD = 0.88D;
+    private static final double NORMAL_RAMP_HEAP_THRESHOLD = 0.80D;
+    /** CPU 超过此值才轻度回收 1 个。 */
+    private static final double NORMAL_SOFT_PRESSURE_CPU = 0.94D;
+    private static final double NORMAL_SOFT_PRESSURE_HEAP = 0.88D;
+    /** CPU 超过此值才减半。 */
+    private static final double NORMAL_HARD_PRESSURE_CPU = 0.98D;
+    private static final double NORMAL_HARD_PRESSURE_HEAP = 0.94D;
+    /**
+     * 高速巡航（鞘翅/极速飞行）档：故意低于 NORMAL，因为玩家每 tick 跨越的区块数
+     * 远大于正常跑图，给再多 worker 也追不上，只会把 CPU 全吃掉、拖垮渲染。
+     * 这里保持 5 不动：0.3.4 只改了 NORMAL（有实测依据 —— 跑图期 16 核只用 5 个），
+     * 巡航档属于显式的 CPU 保护，没有实测数据支持就不动它。
+     */
     private static final int HYPERSPEED_LIMIT = 5;
     private static final int TELEPORT_LIMIT = 12;
+    /**
+     * 0.3.5：NORMAL 档在「玩家前台活动」（移动/交互）时的并发上限。
+     *
+     * <p>目的（用户 2026-09-18 要求）：跑图时把 C2ME 的世界生成并发让出一部分给渲染，
+     * 帧率更稳；一旦停下（静止）立刻恢复到 {@code normalAdaptiveLimit} 的更高值。
+     * 只作用于 NORMAL —— Chunky 独占期必须满载、超速飞行走它自己的档，
+     * 两者都在 {@link #limitForProfile} 里显式跳过本限制。</p>
+     *
+     * <p>取值 5：与改动前的实测水平一致（那时 NORMAL 长期停在 2~5），既能把
+     * 移动期的 CPU 抢占用降下来，又不会低到让 LOD 完全追不上 —— 5 个 worker
+     * 在 16 核机器上仍有足够吞吐维持跑图时的区块补给。</p>
+     */
+    private static final int FOREGROUND_LIMIT = 5;
     private static final int AUTO_PARALLELISM = 0;
     private static final long HARDWARE_REFRESH_NANOS = 1_000_000_000L;
     private static final int HYPERSPEED_NO_TICK_LOAD_LIMIT = 8;
@@ -118,10 +156,37 @@ public final class RuntimeLimiter {
     }
 
     public static int workerPoolSize(int configuredParallelism) {
-        // In auto mode the C2ME-provided static value is only a legacy hint;
-        // use the live hardware budget so a stale value such as 9 cannot cap
-        // modern hybrid CPUs.
-        return currentWorkerPoolSize();
+        // 0.3.3：池大小改为【只按 CPU 核数】决定，不再掺入堆占用率。
+        //
+        // 背景（2026-09-14 真机）：GlobalExecutors.<clinit> 只在【启动时执行一次】，
+        // 而启动/预热阶段堆占用率天然偏高（本机实测启动瞬间即 ≥0.90），于是
+        // hardwareBudgetForTest 的 pressureBudget 档位把池砍半：
+        //     cpuBudget = 16 - reserve(2) = 14  →  pressureBudget = 14/2 = 7
+        // 池大小就此【永久定为 7】，之后堆回落到 ~67% 也不会重建（<clinit> 不再跑），
+        // 而 Math.min(configured, autoBudget) 又让 manual=14 同样被夹到 7。
+        // 结果：16 核机器上世界生成长期只有 7 个 worker（实测 CPU 84.8%、
+        // 0/16 核空闲，却仍跑不满 —— 是线程数不够，不是调度问题）。
+        //
+        // 现在池大小只取决于【核数】，天然适配任何机器（16→14、8→6、32→30、
+        // 4→3），"按硬件自动"的语义不变，只是不再被启动瞬间的内存假象干扰。
+        // 运行期的内存压力仍由 beforeTaskPoll() 的 currentLimit() 动态调节，
+        // 那里能看到实时堆占用，属于正确的干预位置。
+        return cpuOnlyPoolSize();
+    }
+
+    /**
+     * 仅按逻辑核数推导的 worker 池上限：留出少量核给渲染/系统。
+     * 与 {@link #hardwareBudgetForTest} 的 cpuBudget 采用同一套保留策略，
+     * 保证两者口径一致。
+     */
+    static int cpuOnlyPoolSize() {
+        return Math.max(1, cpuOnlyPoolSizeForTest(Runtime.getRuntime().availableProcessors()));
+    }
+
+    static int cpuOnlyPoolSizeForTest(int processors) {
+        int logical = Math.max(1, processors);
+        int reserve = logical <= 4 ? 1 : Math.max(2, logical / 6);
+        return Math.max(1, logical - reserve);
     }
 
     public static int noTickLoadLimit(int configuredLimit) {
@@ -190,9 +255,12 @@ public final class RuntimeLimiter {
                 : maxHeapMb < 8_192
                 ? Math.max(3, logical * 3 / 4)
                 : logical;
-        int pressureBudget = heapUsageRatio >= 0.90D
-                ? Math.max(1, cpuBudget / 2)
-                : heapUsageRatio >= 0.80D
+        // 0.3.3：内存压力档位放宽。ZGC 下堆占用率高是常态（本机实测真生成期
+        // 在 58~94% 之间来回震荡，且 97.9% 也能自行回落到 61%），用 0.80/0.90
+        // 两级大幅降级会把并发砍掉四分之一到一半，反而拖慢生成、延长堆高位时间。
+        // 收敛为单级、且只在接近打满（0.99）时才轻度降级（保留 3/4），
+        // 既维持"按硬件自动"，又不再被正常的堆波动误伤。
+        int pressureBudget = heapUsageRatio >= 0.99D
                 ? Math.max(1, cpuBudget * 3 / 4)
                 : cpuBudget;
         // No arbitrary global cap in automatic mode. The CPU/heap-derived
@@ -264,7 +332,41 @@ public final class RuntimeLimiter {
             case PROFILE_HYPERSPEED -> HYPERSPEED_LIMIT;
             default -> normalAdaptiveLimit(workerPoolSize);
         };
-        return Math.max(1, Math.min(requested, Math.max(1, workerPoolSize)));
+        int limit = Math.max(1, Math.min(requested, Math.max(1, workerPoolSize)));
+        // 0.3.5：仅对 NORMAL 档再套一层「前台活动」上限。
+        //
+        // 需求（2026-09-18 用户原话）：「改档位移动降低 静止恢复 chunky独占满载不要冲突
+        // 超速飞行按照超速飞行的逻辑走不要动」。
+        //   - CHUNKY：上面已 return Math.max(1, workerPoolSize)（满载），且此处显式跳过，
+        //     保证 Chunky 独占期不被这条限制削到；
+        //   - HYPERSPEED：走自己的 HYPERSPEED_LIMIT，显式跳过；
+        //   - TELEPORT：同上跳过；
+        //   - 只有 NORMAL（普通游玩）在玩家移动/交互时降到 FOREGROUND_LIMIT。
+        //
+        // 为什么这样就能「降池」：ExecutorManager 的线程数在 GlobalExecutors.<clinit>
+        // 里只建一次（固定 cpuOnlyPoolSize，本机 14），线程本身无法回收；但准入控制
+        // beforeTaskPoll() -> currentLimit() 每次任务轮询都会重算，所以把 NORMAL 的
+        // 上限压下来，就等于「只有 N 个 worker 能同时推进任务」，其余线程在
+        // MONITOR 上等待 —— 不占 CPU，效果等同于缩池，且随时可恢复。
+        if (profile == PROFILE_NORMAL && isForegroundActivityActive()) {
+            limit = Math.min(limit, Math.max(1, Math.min(FOREGROUND_LIMIT, workerPoolSize)));
+        }
+        return limit;
+    }
+
+    /**
+     * 玩家是否处于「前台活动」（移动 / 与服务端交互）。
+     *
+     * <p>数据源是 chunky-autogen 的 {@code PlayerChunkPriorityGuard.isForegroundActivityActive()}，
+     * 它已经综合了位移采样与交互时间窗，且是纯读的静态方法。用反射探测：
+     * 该 mod 不在时必须静默退化为 false（保持原行为），绝不能因为缺少它而抛错。</p>
+     */
+    private static boolean isForegroundActivityActive() {
+        Method method = ControlMethods.FOREGROUND_ACTIVE;
+        if (method == null) {
+            return false;
+        }
+        return invokeBoolean(method);
     }
 
     private static int normalAdaptiveLimit(int poolSize) {
@@ -281,6 +383,10 @@ public final class RuntimeLimiter {
                     double cpu = readSystemCpuLoad();
                     int previous = Math.min(normalAdaptiveLimit, pool);
                     int floor = Math.min(NORMAL_PRESSURE_FLOOR, pool);
+                    // 0.3.4：健康线只需"没到降级线"即可继续加。原来要求 cpu < 0.65
+                    // 才算健康，在本机（跑图期 CPU 稳定 80~100%）永远不成立，
+                    // 于是起步值就是上限。现在降到 0.88，并把加档步长提到 2，
+                    // 让 NORMAL 能真正爬到 NORMAL_INITIAL_WORKERS 之上。
                     boolean hardPressure = heap >= NORMAL_HARD_PRESSURE_HEAP
                             || (cpu >= 0.0D && cpu >= NORMAL_HARD_PRESSURE_CPU);
                     boolean softPressure = heap >= NORMAL_SOFT_PRESSURE_HEAP
@@ -444,6 +550,13 @@ public final class RuntimeLimiter {
                 "local.plaincraftchunkyautogen.AdaptiveChunkController", "hasActiveTasks");
         private static final Method HYPERSPEED_ACTIVE = findBooleanMethod(
                 "local.plaincraft.hyperspeed.CruiseState", "isCpuProtectionActive");
+        /**
+         * 0.3.5：玩家前台活动（移动/交互）。chunky-autogen 侧已经做好位移采样与
+         * 交互时间窗的合成，这里只读结果，避免在 QoS 里重复实现一套判定。
+         * 缺失时 findBooleanMethod 返回 null，isForegroundActivityActive() 退化为 false。
+         */
+        private static final Method FOREGROUND_ACTIVE = findBooleanMethod(
+                "local.plaincraftchunkyautogen.PlayerChunkPriorityGuard", "isForegroundActivityActive");
 
         private ControlMethods() {
         }
