@@ -1,87 +1,106 @@
-# PlainCraft C2ME Runtime QoS (injected)
+<div align="center">
 
-对应客户端版本：`0.3.5-foreground-lane-cap`
+# PlainCraft C2ME Runtime QoS
 
-这是一个**注入式补丁工程**：用 ASM 把自定义运行时限流逻辑（`local.plaincraftc2meqos.RuntimeLimiter` /
-`FeatureOrderCycleFallback`）注入到原版 C2ME jar，而不是独立分发完整 mod。
+**面向 C2ME (`0.4.0-alpha.0.27` / MC 1.21.1) 的 ASM 字节码注入补丁工程：Worker 线程分档限流、核数预算、NoTickVD 并发控制、Feature 循环错误恢复与 AVX2 ISA 夹紧**
 
-## 结构
-- `src/main/java` 注入后运行的类（运行时限流、特性顺序循环回退）
-- `src/patch/java` ASM 类补丁（改写 C2ME 的 WorkerThread / GlobalExecutors / NoTick / FeatureCycle 调用）
-- `src/test/java` 自测与集成测试
-- `base/` **原版 C2ME 基准 jar**（构建的输入，见下）
-- `build.py` 完整注入构建（含 SHA 校验、自测、字节码验证）
-- `build_dynamic_from_patched.py` 简化构建（以「已打补丁的 jar」为 base 二次注入）
+![Minecraft](https://img.shields.io/badge/Minecraft-1.21.1-5D8731?style=flat-square)
+![Loader](https://img.shields.io/badge/Loader-Fabric-DBD0B4?style=flat-square)
+![Java](https://img.shields.io/badge/Java-21%2B-ED8B00?style=flat-square)
+![Type](https://img.shields.io/badge/Type-ASM%20Binary%20Patch-4A6FA5?style=flat-square)
+![License](https://img.shields.io/badge/License-未声明-7A7A7A?style=flat-square)
 
-## 改哪个文件（速查）
+</div>
 
-| 想改什么 | 改哪个文件 | 说明 |
-|---|---|---|
-| **各档位并发数**（跑图/预生成/传送/巡航） | `src/main/java/local/plaincraftc2meqos/RuntimeLimiter.java` | `NORMAL_INITIAL_WORKERS`、`NORMAL_PRESSURE_FLOOR`、`NORMAL_RAMP_STEP`、`NORMAL_RAMP_CPU_THRESHOLD`、`NORMAL_SOFT_PRESSURE_CPU`、`NORMAL_HARD_PRESSURE_CPU`、`HYPERSPEED_LIMIT`、`TELEPORT_LIMIT`；档位分发看 `limitForProfile`，NORMAL 的爬升/回收看 `normalAdaptiveLimit` |
-| **线程池总大小** | 同上 | `workerPoolSize(int)` / `cpuOnlyPoolSizeForTest(int)`（后者决定留几个核给渲染） |
-| **NoTickVD 并发上限** | 同上 | `noTickLoadLimit` / `noTickLoadLimitForProfile` |
-| **特性顺序循环（Feature order cycle）回退行为** | `src/main/java/local/plaincraftc2meqos/FeatureOrderCycleFallback.java` | 世界生成遇循环依赖时不让它中断 |
-| **4 个 ASM 挂载点本身** | `src/patch/java/C2me*ClassPatch.java` | ⚠️ **只在 C2ME 升级、挂载点变了时才动**。补丁类内有自检，目标方法/字段找不到会直接抛异常，不会静默打空 |
-| **自测** | `src/test/java/local/plaincraftc2meqos/*SelfTest.java` | `build.py` 会自动编译并 `-Xverify:all` 运行，失败即中止构建 |
+---
 
-改了 `src/main/java` 下的任何类，直接重跑 `build.py` 即可；只有挂载点变化才需要碰 `src/patch/java`。
+## 简介
 
-## 基准 jar
+`plaincraft-c2me-runtime-qos`（对应客户端运行版本 `0.3.5-foreground-lane-cap` / natives-math `0.3.6` 夹紧）是一个**ASM 二进制 JAR 注入补丁工程**（非 Gradle 项目）。它通过 `org.ow2.asm` 直接改写官方 `c2me-fabric-mc1.21.1-0.4.0-alpha.0.27.jar` 内部 **4 个嵌套子 JAR 中的 5 个目标类**，并注入自定义运行时类 `RuntimeLimiter` 与 `FeatureOrderCycleFallback`。
 
-`base/c2me-fabric-mc1.21.1-0.4.0-alpha.0.27.jar`
+---
 
-- 来源：Modrinth 上 C2ME-fabric 的 `0.4.0-alpha.0.27 backport devbuild for 1.21.1`
-- SHA-256：`F0A488FA26A1D1C7668F644527C470941D41474DA2D7D620620DA13473509B84`
-- 与 `build.py` 里的 `C2ME_BASE_SHA256` 常量一致
+## 工作原理与 5 个 ASM 注入点
 
-**⚠️ 必须用这个 jar**：`build.py` 会校验它的 SHA-256，不匹配会拒绝构建。
-有了它就能从**干净基准**构建；`build_dynamic_from_patched.py` 只是为了在
-拿不到基准时能对已注入的 jar 再注入一次，属于应急路径。
-
-## 构建
-
-```bash
-python build.py \
-  --c2me-base base/c2me-fabric-mc1.21.1-0.4.0-alpha.0.27.jar \
-  --c2me-output build/c2me-qos-<版本>.jar \
-  --javac <JDK21>/bin/javac.exe \
-  --java  <JDK21>/bin/java.exe \
-  --asm      <asm-9.x.jar> \
-  --asm-tree <asm-tree-9.x.jar>
-```
-
-`build.py` 会依次：编译主类 → 编译并运行自测（`-Xverify:all`）→ 逐类执行 4 个 ASM 补丁 →
-重写三层嵌套 jar（base / notickvd / rewrites-chunk-system）→ 输出构建报告 JSON。
-任一环节失败都会中止，不会产出半成品。
-
-ASM 库可直接取 Gradle 缓存里的：
-
-```
-~/.gradle/caches/modules-2/files-2.1/org.ow2.asm/asm/9.10.1/*/asm-9.10.1.jar
-~/.gradle/caches/modules-2/files-2.1/org.ow2.asm/asm-tree/9.10.1/*/asm-tree-9.10.1.jar
-```
-
-## 补丁挂载点
-
-| # | 目标类 | 挂载点 | 作用 |
+| # | 嵌套子 JAR | 目标类与挂载点 | 注入逻辑与作用 |
 |---|---|---|---|
-| ① | `com.ishland.flowsched.executor.WorkerThread` | `pollTasks()Z` 首尾 | 每个任务轮询前后调用 `RuntimeLimiter.beforeTaskPoll/afterTaskPoll`，实现按 profile 限流 |
-| ② | `com.ishland.c2me.base.common.GlobalExecutors` | `<clinit>` 里 `GLOBAL_EXECUTOR_PARALLELISM` 的读取处 | 把线程池大小交给 `RuntimeLimiter.workerPoolSize` 决定 |
-| ③ | `com.ishland.c2me.notickvd.common.PlayerNoTickLoader` | 并发上限 | 接入 `RuntimeLimiter.noTickLoadLimit` |
-| ④ | `com.ishland.c2me.rewrites.chunksystem.common.statuses.VanillaWorldGenerationDelegate` | 特性顺序解析 | 遇 `Feature order cycle found` 时回退，避免世界生成中断 |
+| ① | `c2me-fabric-base-...-all.jar` | `WorkerThread.pollTasks()Z`（方法入口 & 全部 `IRETURN`） | 调用 `RuntimeLimiter.beforeTaskPoll()` / `afterTaskPoll()`，按运行档位与前台移动状态动态限流 |
+| ② | `c2me-fabric-base-...-all.jar` | `GlobalExecutors.<clinit>()` 读取 `GLOBAL_EXECUTOR_PARALLELISM` 处 | 交由 `RuntimeLimiter.workerPoolSize(int)` 按逻辑核数计算线程池上限（不再受启动瞬间高堆占用率误伤） |
+| ③ | `c2me-fabric-notickvd-...jar` | `PlayerNoTickLoader.tickFutures()V` 读取 `maxConcurrentChunkLoads` 处 | 交由 `RuntimeLimiter.noTickLoadLimit(int)` 按运行档位约束 NoTickVD 并发加载上限 |
+| ④ | `c2me-fabric-rewrites-chunk-system-...jar` | `VanillaWorldGenerationDelegate.upgradeToThis` 第 3 个 `ARETURN`（生成路径） | 包装 `FeatureOrderCycleFallback.wrap(...)`，当 `minecraft:features` 阶段抛出 `"Feature order cycle found"` 时跳过该区块的群系装饰并推进区块状态，防止世界生成任务链路崩断 |
+| ⑤ | `c2me-fabric-opts-natives-math-...jar` | `NativeLoader.<clinit>()` 调用 `invokeExact(Z)I` 后 | 插入 `Math.min(index, 4)` 将原生数学库 ISA 索引无条件夹紧至 **AVX2**，规避 Zen 5 等支持 AVX512 的 CPU 在 `natives-math.dll` 中发生 `0xc0000005` 崩溃 |
 
-## 上游源码
+> 详情及 `RuntimeLimiter` 各档位预算规则参见 [docs/asm-patches.md](docs/asm-patches.md)。
 
-补丁基于 C2ME 上游的 **`backports/1.21.1`** 构建工程（**不是** `ver/1.21.1`，后者是旧主线）：
-
+```mermaid
+flowchart TD
+    B["C2ME 基准 JAR (c2me-fabric-mc1.21.1-0.4.0-alpha.0.27.jar)"] --> U["解包 4 个嵌套子 JAR"]
+    U --> P1["C2meWorkerClassPatch -> WorkerThread"]
+    U --> P2["C2meGlobalExecutorClassPatch -> GlobalExecutors"]
+    U --> P3["C2meNoTickClassPatch -> PlayerNoTickLoader"]
+    U --> P4["C2meFeatureCycleClassPatch -> VanillaWorldGenerationDelegate"]
+    U --> P5["C2meNativesMathClassPatch -> NativeLoader (AVX2 Clamp)"]
+    P1 & P2 & P3 & P4 & P5 --> R["注入 RuntimeLimiter / FeatureOrderCycleFallback 并剥离签名文件"]
+    R --> O["输出打好补丁的 C2ME JAR + build-report.json"]
 ```
+
+---
+
+## 运行环境、基准 JAR 与配置
+
+### 1. 基准 JAR 要求（重要）
+
+`.gitignore` 已忽略 `/base/`，因此**仓库不包含上游二进制基准 JAR**，构建前需自行在本地准备：
+
+- **C2ME 基准**：`base/c2me-fabric-mc1.21.1-0.4.0-alpha.0.27.jar`（来自 Modrinth `0.4.0-alpha.0.27 backport devbuild for 1.21.1`）
+  - 强制校验 SHA-256：`F0A488FA26A1D1C7668F644527C470941D41474DA2D7D620620DA13473509B84`
+- **Chunky AutoGen 伴随基准（可选 `--chunky-base`）**：若传入则强制校验 SHA-256 `3E443780A0FFA4D3D3D84C1C5BC4E11771B73B43A0BF157D74F6903941FC7D8B`，移除旧版 `plaincraft-c2me-runtime-limiter.mixins.json` 并更新版本为 `0.7.16-local`。
+- **Java / ASM 依赖**：`javac` / `java`（`--release 21` 目标）、`asm-9.x.jar` 与 `asm-tree-9.x.jar`（可取自本地 Gradle 缓存）。
+
+### 2. 运行期配置文件与档位
+
+`RuntimeLimiter` **不使用** JVM `-D` 系统属性，启动时读取 `config/plaincraft-chunky-autogen.properties`：
+
+- `performanceC2meParallelismMode`：默认 `"auto"`（按处理器核数与堆状态动态决定预算）；仅当显式设为 `"manual"` 时才读取 `performanceC2meParallelism`（`1..128`）作为池上限约束。
+- **可选伴随模组探测**：通过 `Class.forName(..., false, ...)` 无硬依赖反射探测 `chunky-autogen`（`AdaptiveChunkController`、`ChunkyRuntimeSafety`、`PlayerChunkPriorityGuard`）、`twilightteleportintent`、`immersivegatewaysstability` 与 `hyperspeed`（`CruiseState`），缺失时自动安全退化。
+
+---
+
+## 构建与自测
+
+```powershell
+python build.py `
+  --c2me-base base/c2me-fabric-mc1.21.1-0.4.0-alpha.0.27.jar `
+  --c2me-output build/c2me-qos-patched.jar `
+  --javac <jdk-21+-bin>/javac.exe `
+  --java  <jdk-21+-bin>/java.exe `
+  --asm      <path-to>/asm-9.10.1.jar `
+  --asm-tree <path-to>/asm-tree-9.10.1.jar
+```
+
+`build.py` 会严格按序执行：
+1. 校验基准 JAR 的 SHA-256；
+2. 从基准 JAR 内提取嵌套的 `rxjava-3.1.12.jar` 与 `reactive-streams-1.0.4.jar`，使用 `--release 21` 编译主类、测试类与 5 个 ASM 补丁类；
+3. 以 `java -Xverify:all` 运行 `RuntimeLimiterSelfTest` 与 `FeatureOrderCycleFallbackSelfTest`（失败即中止）；
+4. 逐类执行 5 个 ASM 补丁（同样带 `-Xverify:all`）并重写 4 个嵌套 JAR；
+5. 对输出 JAR 进行条目计数与字节码常量池断言校验，并生成 `build/build-report.json`。
+
+**应急二次注入脚本**：若需在不重新执行完整 ASM 挂载的情况下仅更新 `RuntimeLimiter.java`，可使用 `build_dynamic_from_patched.py`（向已打补丁的 C2ME JAR 替换 `RuntimeLimiter.class` 与 `RuntimeLimiter$ControlMethods.class`）。
+
+---
+
+## 上游源码参考
+
+本补丁对应 C2ME 上游 **`backports/1.21.1`** 分支（而非旧主线 `ver/1.21.1`）：
+
+```text
 backports/1.21.1
-├── C2ME-fabric/      子模块 → 内含真实源码 + FlowSched + 4 个移植补丁
+├── C2ME-fabric/      子模块 -> 真实源码 + FlowSched + 4 个移植补丁
 ├── FlowSched/        子模块
 └── current-upstream  = tag-d870bc7933840ba621ad9cb41a556da4c06e7d6c
 ```
 
-拉取（子模块用 SSH URL，需临时替换为 HTTPS）：
+拉取命令（子模块默认 SSH URL，需临时替换为 HTTPS）：
 
 ```bash
 git clone --depth 1 --branch backports/1.21.1 \
@@ -92,6 +111,16 @@ git config submodule.FlowSched.url   https://github.com/RelativityMC/FlowSched.g
 git submodule update --init --recursive --depth 1
 ```
 
-真实源码在 `C2ME-fabric/C2ME-fabric/`（`bb32ce8`，739 个 `.java`）。
-已核验：原版 jar 的 146 个顶层类里 **145 个**能在该源码树中找到
-（唯一差异 `ScopedValueEmulation` 由移植补丁 `0003-*.patch` 生成，属预期）。
+---
+
+## 已知限制
+
+1. **严格绑定 C2ME 版本与 SHA-256**：`build.py` 强制校验 `0.4.0-alpha.0.27` 基准哈希与目标类字节码结构（如 `Upgrade` 恰好 3 个 `ARETURN`、`GlobalExecutors` 恰好 1 次 `GETSTATIC` 读取）；升级 C2ME 后需重新核对 `src/patch/java/`。
+2. **`FeatureOrderCycleFallback` 行为边界**：当区块触发 `"Feature order cycle found"` 时，该单一区块的 `minecraft:features` 装饰会被跳过以保住世界生成流程不断裂，其他正常区块不受影响。
+3. **AVX2 夹紧不可配置**：`C2meNativesMathClassPatch` 在字节码层无条件将 `ISA_x86_64` 枚举索引夹紧为 `<= 4`（AVX2），以防止 `allowAVX512=false` 时原生 DLL 仍走 AVX512 路径崩溃。
+
+---
+
+## 许可证
+
+`未声明`（仓库自身为注入补丁工程，不含 `LICENSE` 或 `fabric.mod.json`；运行产物基于上游 C2ME 二进制再封装）。

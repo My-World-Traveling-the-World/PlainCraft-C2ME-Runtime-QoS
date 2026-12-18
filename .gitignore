@@ -1,3 +1,16 @@
 /build/
+build-dynamic/
 /base/
 _backup-*/
+out/
+bin/
+.gradle/
+__pycache__/
+*.pyc
+*.class
+*.jar
+.idea/
+*.iml
+.vscode/
+logs/
+*.log
