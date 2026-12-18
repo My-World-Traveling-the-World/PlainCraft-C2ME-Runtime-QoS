@@ -9,6 +9,8 @@
 ![Java](https://img.shields.io/badge/Java-21%2B-ED8B00?style=flat-square)
 ![Type](https://img.shields.io/badge/Type-ASM%20Binary%20Patch-4A6FA5?style=flat-square)
 ![License](https://img.shields.io/badge/License-未声明-7A7A7A?style=flat-square)
+[![GitHub Stars](https://img.shields.io/github/stars/My-World-Traveling-the-World/PlainCraft-C2ME-Runtime-QoS?style=flat-square)](https://github.com/My-World-Traveling-the-World/PlainCraft-C2ME-Runtime-QoS/stargazers)
+[![GitHub Issues](https://img.shields.io/github/issues/My-World-Traveling-the-World/PlainCraft-C2ME-Runtime-QoS?style=flat-square)](https://github.com/My-World-Traveling-the-World/PlainCraft-C2ME-Runtime-QoS/issues)
 
 </div>
 
@@ -124,3 +126,12 @@ git submodule update --init --recursive --depth 1
 ## 许可证
 
 `未声明`（仓库自身为注入补丁工程，不含 `LICENSE` 或 `fabric.mod.json`；运行产物基于上游 C2ME 二进制再封装）。
+---
+
+## 🧩 云游四海生态
+
+本项目属于 **[云游四海（PlainCraft）](https://github.com/My-World-Traveling-the-World)** Minecraft 1.21.1 Fabric 开源模组生态：
+
+- 🌏 **[云游四海组织主页](https://github.com/My-World-Traveling-the-World)** — 全生态 44 个公开模组/组件索引与世界生成架构总览
+- 🔌 **[PlainCraft-Worldgen-API](https://github.com/My-World-Traveling-the-World/PlainCraft-Worldgen-API)** — 公共世界生成与负载协同前置契约（`roadweaver_api`）
+- 🌊 **[Streams-Reflowing](https://github.com/My-World-Traveling-the-World/Streams-Reflowing)** → 🏯 **[PlainCraft-Great-Wall](https://github.com/My-World-Traveling-the-World/PlainCraft-Great-Wall)** → 🛤️ **[Roadweaver-Remastered](https://github.com/My-World-Traveling-the-World/Roadweaver-Remastered)** — 主世界严格串行生成核心三部曲
