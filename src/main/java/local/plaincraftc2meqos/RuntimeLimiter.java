@@ -98,9 +98,7 @@ public final class RuntimeLimiter {
 
     public static void beforeTaskPoll() {
         POLL_CALLS.incrementAndGet();
-        int profile = currentProfile();
-        int limit = limitForProfile(profile, workerPoolSize);
-        if (REPORTED_ACTIVE.compareAndSet(false, true)) {
+        if (!REPORTED_ACTIVE.get() && REPORTED_ACTIVE.compareAndSet(false, true)) {
             System.out.printf(
                     "[PlainCraft C2ME QoS] Direct WorkerThread gate active: configuredPool=%s, logical=%d, dynamicBudget=%d, actualPool=%d, normal=%d, hyperspeed=%d, chunky=%d, teleport=%d.%n",
                     CONFIGURED_PARALLELISM > 0 ? Integer.toString(CONFIGURED_PARALLELISM) : "auto",
@@ -116,7 +114,7 @@ public final class RuntimeLimiter {
                     limitForTest(true, true, true, Runtime.getRuntime().availableProcessors(),
                             CONFIGURED_PARALLELISM));
         }
-        reportProfile(profile, limit);
+        reportProfile(currentProfile());
         if (Boolean.TRUE.equals(ADMITTED.get())) {
             return;
         }
@@ -142,7 +140,8 @@ public final class RuntimeLimiter {
         if (!Boolean.TRUE.equals(ADMITTED.get())) {
             return;
         }
-        ADMITTED.remove();
+        // Fixed worker threads reuse the same entry across polls.
+        ADMITTED.set(Boolean.FALSE);
         synchronized (MONITOR) {
             if (active > 0) {
                 --active;
@@ -415,19 +414,14 @@ public final class RuntimeLimiter {
         return Math.max(1, Math.min(normalAdaptiveLimit, pool));
     }
 
-    private static double readSystemCpuLoad() {
+    static double readSystemCpuLoad() {
         try {
-            Object bean = ManagementFactory.getOperatingSystemMXBean();
-            Method method = bean.getClass().getMethod("getCpuLoad");
-            if (!method.canAccess(bean)) {
-                method.setAccessible(true);
-            }
-            Object value = method.invoke(bean);
-            if (value instanceof Number number) {
-                double load = number.doubleValue();
+            // The concrete MXBean implementation is in a non-exported JDK package.
+            if (ManagementFactory.getOperatingSystemMXBean() instanceof com.sun.management.OperatingSystemMXBean bean) {
+                double load = bean.getCpuLoad();
                 return load >= 0.0D && load <= 1.0D ? load : -1.0D;
             }
-        } catch (ReflectiveOperationException | RuntimeException ignored) {
+        } catch (LinkageError | RuntimeException ignored) {
             // Optional telemetry; heap pressure still controls the ramp.
         }
         return -1.0D;
@@ -442,11 +436,11 @@ public final class RuntimeLimiter {
         };
     }
 
-    private static void reportProfile(int profile, int limit) {
-        int previous = REPORTED_PROFILE.getAndSet(profile);
-        if (previous == profile) {
+    private static void reportProfile(int profile) {
+        if (REPORTED_PROFILE.get() == profile || REPORTED_PROFILE.getAndSet(profile) == profile) {
             return;
         }
+        int limit = limitForProfile(profile, currentWorkerPoolSize());
         String name = switch (profile) {
             case PROFILE_TELEPORT -> "teleport";
             case PROFILE_CHUNKY -> "chunky";

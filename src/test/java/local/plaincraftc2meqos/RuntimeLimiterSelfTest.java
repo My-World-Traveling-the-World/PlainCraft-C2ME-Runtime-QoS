@@ -1,5 +1,7 @@
 package local.plaincraftc2meqos;
 
+import java.lang.management.ManagementFactory;
+
 public final class RuntimeLimiterSelfTest {
     private RuntimeLimiterSelfTest() {
     }
@@ -49,6 +51,38 @@ public final class RuntimeLimiterSelfTest {
                 "missing optional control mods must degrade to the adaptive normal profile");
         require(RuntimeLimiter.noTickLoadLimit(24) == 24,
                 "the normal runtime profile must preserve configured no-tick loads");
+        verifyCpuTelemetry();
+        verifyWorkerPolls();
+    }
+
+    private static void verifyCpuTelemetry() {
+        if (ManagementFactory.getOperatingSystemMXBean() instanceof com.sun.management.OperatingSystemMXBean bean
+                && bean.getCpuLoad() >= 0.0D) {
+            double load = RuntimeLimiter.readSystemCpuLoad();
+            require(load >= 0.0D && load <= 1.0D,
+                    "The limiter must read available CPU telemetry without opening JDK internals.");
+        }
+    }
+
+    private static void verifyWorkerPolls() {
+        pollRepeatedly(10_000);
+        require(RuntimeLimiter.maximumObservedActive() == 1, "One worker must reuse its admission slot.");
+        if (ManagementFactory.getThreadMXBean() instanceof com.sun.management.ThreadMXBean threads
+                && threads.isThreadAllocatedMemorySupported() && threads.isThreadAllocatedMemoryEnabled()) {
+            int polls = 20_000;
+            long before = threads.getCurrentThreadAllocatedBytes();
+            pollRepeatedly(polls);
+            long allocated = threads.getCurrentThreadAllocatedBytes() - before;
+            // Allow occasional profile refreshes, but catch even one new ThreadLocal entry per poll.
+            require(allocated < polls * 16L, "Worker polls allocated " + allocated + " bytes for " + polls + " polls.");
+        }
+    }
+
+    private static void pollRepeatedly(int polls) {
+        for (int i = 0; i < polls; ++i) {
+            RuntimeLimiter.beforeTaskPoll();
+            RuntimeLimiter.afterTaskPoll();
+        }
     }
 
     private static void require(boolean condition, String message) {

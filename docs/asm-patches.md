@@ -19,6 +19,14 @@
   - 轻度回收（`-1`，不低于 `5`）：`heap >= 88%` 或 `cpu >= 94%`
   - 重度回收（`min(prev - 2, prev / 2)`，不低于 `5`）：`heap >= 94%` 或 `cpu >= 98%`
 
+### 2026-12-29　CPU 采样和工作线程轮询
+
+普通游玩档通过 `com.sun.management.OperatingSystemMXBean.getCpuLoad()` 读取系统 CPU 负载。接口不可用或读数超出 `[0, 1]` 时返回 `-1`，由堆压力决定升降档。工作线程归还额度时将线程本地标记设为 `false`，下次轮询复用该标记。档位变化时日志才额外计算并发上限，每次准入仍检查当前额度。
+
+JDK 21 固定堆 256 MiB，单线程运行普通档，用计数替身记录前台状态查询。预热 10 万次后测 3 轮，每轮 10 万次。旧实现和新包内的 `RuntimeLimiter` 分别查询 20 万次和 10 万次，`ThreadMXBean` 测得的每轮分配量中位数分别为 3,200,000 字节和 0 字节。系统 CPU 采样 3 次，旧实现均为 `-1`，新包均为 `1.0`。数据仅覆盖离线轮询，记录见本地 `build/verify-runtime-qos/poll-verification.log`。
+
+使用 JDK 21、ASM 9.10.1 和本地基准包在 `build/verify-runtime-qos/` 执行完整 `build.py`。基准 SHA-256 校验、`-Xverify:all` 两项自测、5 个 ASM 补丁和 4 个嵌套包校验通过。回读确认嵌套包内两个限流类与本次编译结果逐字节一致。报告见 `build/verify-runtime-qos/build/build-report.json`。本地产物 `build/c2me-qos-patched.jar` 共 3,823,337 字节，SHA-256 `05973805eb3a5e7e1c885043973b1a45c8c807fb17feda196ba9416d79b141e8`。
+
 ## 2. `C2meNativesMathClassPatch` 索引契约
 
 `com.ishland.c2me.opts.natives_math.common.NativeLoader` 静态初始化块通过 `c2me_natives_get_system_isa(boolean allowAVX512)` 返回 `ISA_x86_64` 枚举索引：
