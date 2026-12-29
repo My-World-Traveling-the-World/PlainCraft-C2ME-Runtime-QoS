@@ -27,6 +27,8 @@ JDK 21 固定堆 256 MiB，单线程运行普通档，用计数替身记录前�
 
 使用 JDK 21、ASM 9.10.1 和本地基准包在 `build/verify-runtime-qos/` 执行完整 `build.py`。基准 SHA-256 校验、`-Xverify:all` 两项自测、5 个 ASM 补丁和 4 个嵌套包校验通过。回读确认嵌套包内两个限流类与本次编译结果逐字节一致。报告见 `build/verify-runtime-qos/build/build-report.json`。本地产物 `build/c2me-qos-patched.jar` 共 3,823,337 字节，SHA-256 `05973805eb3a5e7e1c885043973b1a45c8c807fb17feda196ba9416d79b141e8`。
 
+2026-12-29 已按 `c2me` ID 更新启用包并复核摘要。传送集成用例按当次采样的并发预算与线程池容量判定普通档，覆盖自动、手动限 4 和单核限 1 三种设置。Chunky、Gateway 和 Twilight 的进入及恢复共 21 项检查通过。
+
 ## 2. `C2meNativesMathClassPatch` 索引契约
 
 `com.ishland.c2me.opts.natives_math.common.NativeLoader` 静态初始化块通过 `c2me_natives_get_system_isa(boolean allowAVX512)` 返回 `ISA_x86_64` 枚举索引：
