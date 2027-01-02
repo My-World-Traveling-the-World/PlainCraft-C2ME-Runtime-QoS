@@ -7,11 +7,17 @@
 | 档位 | 触发来源（反射探测） | Worker 并发上限 | NoTickVD 上限 |
 |---|---|---|---|
 | `teleport` | `TeleportDestinationPrewarmer` / `GatewayPrewarmManager` / `ChunkyRuntimeSafety.teleportAdmissionPauseActive` / `TeleportStreamingPriorityGate` | `min(12, workerPoolSize)` | `min(configured, 12)` |
-| `chunky` | `AdaptiveChunkController.hasActiveTasks()` | `workerPoolSize`（硬件上限满载） | `configured` |
+| `chunky` | `generationPriorityActive()`，旧版回退到 `hasActiveTasks()` | 手动预生成、预检及开局按线程池容量运行 | `configured` |
 | `hyperspeed` | `CruiseState.isCpuProtectionActive()` | `min(5, workerPoolSize)` | `min(configured, 8)` |
 | `normal` | 默认游玩态 | 自适应爬坡/回收：初始 `8`，步长 `2`，保底 `5`；若 `PlayerChunkPriorityGuard.isForegroundActivityActive()` 为真（移动/交互），再限制为 `min(limit, 5)` | `configured` |
 
 ### 核数与堆压力预算
+
+0.3.8 按 JVM 最大堆计算占用率。堆压力为 2、3 时分别收至线程池的一半、四分之一，最低保留两路且服从当前池大小。普通游玩在帧率压力为 2、3 时也执行对应收缩。前台活动按 25 毫秒缓存，归还名额时只唤醒一名等待者。
+
+手动预生成与开局预热在堆压力 2 档时，读取 AutoTune 发布的 `plaincraft.autotune.afterGcPercent`。回收后整数百分比至多 81% 时，已准入区块可用整个工作池完成，达到 83% 或读数缺失时回到半池。堆压力 3 档始终执行四分之一上限。
+
+NoTickVD 按上表先取配置和场景上限。普通跑图帧压 2、3 档分别最多加载 8、4 块。预生成以外的场景在堆压 2 档时最多加载 8 块，Voxy 积压时最多 4 块，两者叠加时最多 2 块。堆压 3 档在所有场景均限制为至多 2 块。已提交的任务继续执行。
 
 - **初始线程池大小 `workerPoolSize(int)`**：仅按逻辑核数计算（`logical <= 4` 保留 `1` 核，否则保留 `max(2, logical / 6)` 核），避免启动阶段高堆占用的假象将池大小永久锁死。
 - **运行期自适应阈值（`normalAdaptiveLimit`）**：

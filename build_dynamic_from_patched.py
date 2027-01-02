@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import io
 import json
-import shutil
 import subprocess
 import tempfile
 import zipfile
@@ -51,16 +50,15 @@ def main() -> None:
     parser.add_argument("--base", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--javac", required=True, type=Path)
+    parser.add_argument("--build-dir", type=Path)
     args = parser.parse_args()
 
     project = Path(__file__).resolve().parent
-    build = project / "build-dynamic"
-    if build.exists():
-        shutil.rmtree(build)
+    build = args.build_dir or project / "build-dynamic"
     classes = build / "classes"
     tests = build / "tests"
-    classes.mkdir(parents=True)
-    tests.mkdir(parents=True)
+    classes.mkdir(parents=True, exist_ok=True)
+    tests.mkdir(parents=True, exist_ok=True)
 
     source = project / "src/main/java/local/plaincraftc2meqos/RuntimeLimiter.java"
     run([
@@ -99,8 +97,8 @@ def main() -> None:
         "baseSha256": sha256(args.base),
         "outputSha256": sha256(args.output),
         "mode": "dynamic-hardware-budget",
-        "workerPool": "logical processors minus dynamic reserve, heap-pressure adjusted",
-        "chunky": "dynamic hardware budget; no fixed nine-worker cap",
+        "workerPool": "CPU-sized pool, independent runtime heap protection",
+        "chunky": "startup and manual generation ignore frame pressure",
         "manualOverride": "requires performanceC2meParallelismMode=manual",
     }
     (build / "build-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

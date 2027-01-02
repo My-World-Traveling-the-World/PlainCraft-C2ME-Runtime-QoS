@@ -26,6 +26,22 @@ public final class RuntimeLimiterSelfTest {
                 "HyperSpeed must use 5 workers.");
         require(RuntimeLimiter.limitForTest(false, true, true, 24, 0) == 20,
                 "Chunky must use the dynamic hardware budget instead of a fixed nine-worker cap.");
+        require(RuntimeLimiter.pressureLimit(14, 14, false, true, 3, 0) == 14,
+                "Frame pressure cannot throttle startup or manual generation.");
+        require(RuntimeLimiter.pressureLimit(14, 14, false, false, 0, 2) == 7,
+                "Heap pressure must still limit concurrent generation.");
+        require(RuntimeLimiter.generationHeadroom(81, 2, false)
+                        && RuntimeLimiter.generationHeadroom(82, 2, true)
+                        && !RuntimeLimiter.generationHeadroom(82, 2, false)
+                        && !RuntimeLimiter.generationHeadroom(83, 2, true)
+                        && !RuntimeLimiter.generationHeadroom(75, 3, true)
+                        && !RuntimeLimiter.generationHeadroom(-1, 2, true),
+                "The generation window needs measured headroom and must yield at critical pressure.");
+        require(RuntimeLimiter.pressureLimit(14, 14, true, true, 1, 0) == 5
+                        && RuntimeLimiter.pressureLimit(14, 14, true, true, 3, 0) == 3,
+                "Moving and render pressure must bound normal play independently.");
+        require(RuntimeLimiter.pressureLimit(1, 1, true, true, 3, 3) == 1,
+                "Pressure must respect the single-worker floor.");
         require(RuntimeLimiter.limitForTest(true, true, true, 24, 0) == 12,
                 "Teleport retains its bounded safety profile while Chunky is dynamic.");
         require(RuntimeLimiter.limitForTest(true, true, true, 32, 6) == 6,
@@ -46,6 +62,15 @@ public final class RuntimeLimiterSelfTest {
                 "HyperSpeed must not raise a lower configured no-tick limit.");
         require(RuntimeLimiter.noTickLoadLimitForTest(false, false, true, 0) == 1,
                 "The no-tick limit must retain a one-load floor.");
+        require(RuntimeLimiter.backgroundLoads(32, false, 2, 0, false) == 8
+                        && RuntimeLimiter.backgroundLoads(32, false, 3, 0, false) == 4
+                        && RuntimeLimiter.backgroundLoads(32, false, 0, 2, false) == 8
+                        && RuntimeLimiter.backgroundLoads(32, false, 0, 0, true) == 4
+                        && RuntimeLimiter.backgroundLoads(32, false, 0, 2, true) == 2
+                        && RuntimeLimiter.backgroundLoads(32, true, 3, 2, true) == 32
+                        && RuntimeLimiter.backgroundLoads(32, true, 3, 3, false) == 2
+                        && RuntimeLimiter.backgroundLoads(1, false, 3, 3, true) == 1,
+                "NoTickVD pressure must bound new reads without raising a configured ceiling.");
         require(RuntimeLimiter.currentLimit() >= 1
                         && RuntimeLimiter.currentLimit() <= RuntimeLimiter.workerPoolSizeForTest(0, 24),
                 "missing optional control mods must degrade to the adaptive normal profile");

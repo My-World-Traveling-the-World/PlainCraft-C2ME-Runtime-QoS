@@ -18,7 +18,7 @@
 
 ## 简介
 
-`plaincraft-c2me-runtime-qos`（对应客户端运行版本 `0.3.5-foreground-lane-cap` / natives-math `0.3.6` 夹紧）是一个**ASM 二进制 JAR 注入补丁工程**（非 Gradle 项目）。它通过 `org.ow2.asm` 直接改写官方 `c2me-fabric-mc1.21.1-0.4.0-alpha.0.27.jar` 内部 **4 个嵌套子 JAR 中的 5 个目标类**，并注入自定义运行时类 `RuntimeLimiter` 与 `FeatureOrderCycleFallback`。
+`plaincraft-c2me-runtime-qos` 的当前安装件标记为 `plaincraft-qos-direct.0.3.8`。本工程通过 `org.ow2.asm` 修改 `c2me-fabric-mc1.21.1-0.4.0-alpha.0.27.jar` 的嵌套模块，加入 `RuntimeLimiter` 与 `FeatureOrderCycleFallback`，并保留原生数学指令集限制。手动 Chunky、预检和开局可使用线程池容量，日常移动时优先保留前台资源。[调度规则](docs/asm-patches.md)
 
 ---
 

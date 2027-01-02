@@ -87,7 +87,13 @@ public final class RuntimeLimiter {
     private static final AtomicLong NO_TICK_LIMIT_CALLS = new AtomicLong();
     private static volatile long refreshAfterNanos;
     private static volatile int cachedProfile = PROFILE_NORMAL;
+    private static volatile boolean foreground;
+    private static volatile int framePressure;
+    private static volatile int heapPressure;
+    private static volatile boolean generationHeadroom;
+    private static volatile boolean ingestBacklog;
     private static int active;
+    private static int waiting;
     private static int maximumObservedActive;
     private static int reportedNoTickProfile = -1;
     private static int reportedNoTickConfigured = -1;
@@ -122,9 +128,12 @@ public final class RuntimeLimiter {
         synchronized (MONITOR) {
             while (active >= currentLimit()) {
                 try {
-                    MONITOR.wait(1L);
+                    ++waiting;
+                    MONITOR.wait(25L);
                 } catch (InterruptedException exception) {
                     interrupted = true;
+                } finally {
+                    --waiting;
                 }
             }
             ++active;
@@ -146,7 +155,7 @@ public final class RuntimeLimiter {
             if (active > 0) {
                 --active;
             }
-            MONITOR.notifyAll();
+            if (waiting > 0) MONITOR.notify();
         }
     }
 
@@ -276,7 +285,7 @@ public final class RuntimeLimiter {
                     Runtime runtime = Runtime.getRuntime();
                     long total = runtime.totalMemory();
                     long used = total - runtime.freeMemory();
-                    double heapRatio = total <= 0L ? 0.0D : used / (double) total;
+                    double heapRatio = used / (double) runtime.maxMemory();
                     int autoBudget = hardwareBudgetForTest(
                             runtime.availableProcessors(),
                             (int) Math.min(Integer.MAX_VALUE, runtime.maxMemory() / 1024L / 1024L),
@@ -314,6 +323,14 @@ public final class RuntimeLimiter {
             boolean chunky = !teleport && invokeBoolean(ControlMethods.CHUNKY_ACTIVE);
             boolean hyperspeed = !teleport && !chunky
                     && invokeBoolean(ControlMethods.HYPERSPEED_ACTIVE);
+            // Status queries used to call back through reflection for every worker poll.
+            boolean normal = !teleport && !chunky && !hyperspeed;
+            foreground = normal && invokeBoolean(ControlMethods.FOREGROUND_ACTIVE);
+            framePressure = normal ? Integer.getInteger("plaincraft.autotune.framePressure", 0) : 0;
+            heapPressure = Integer.getInteger("plaincraft.autotune.heapPressure", 0);
+            int retained = chunky ? Integer.getInteger("plaincraft.autotune.afterGcPercent", -1) : -1;
+            generationHeadroom = generationHeadroom(retained, heapPressure, generationHeadroom);
+            ingestBacklog = !chunky && invokeBoolean(ControlMethods.INGEST_BACKLOG);
             cachedProfile = teleport
                     ? PROFILE_TELEPORT
                     : chunky
@@ -331,41 +348,29 @@ public final class RuntimeLimiter {
             case PROFILE_HYPERSPEED -> HYPERSPEED_LIMIT;
             default -> normalAdaptiveLimit(workerPoolSize);
         };
-        int limit = Math.max(1, Math.min(requested, Math.max(1, workerPoolSize)));
-        // 0.3.5：仅对 NORMAL 档再套一层「前台活动」上限。
-        //
-        // 需求（2026-09-18 用户原话）：「改档位移动降低 静止恢复 chunky独占满载不要冲突
-        // 超速飞行按照超速飞行的逻辑走不要动」。
-        //   - CHUNKY：上面已 return Math.max(1, workerPoolSize)（满载），且此处显式跳过，
-        //     保证 Chunky 独占期不被这条限制削到；
-        //   - HYPERSPEED：走自己的 HYPERSPEED_LIMIT，显式跳过；
-        //   - TELEPORT：同上跳过；
-        //   - 只有 NORMAL（普通游玩）在玩家移动/交互时降到 FOREGROUND_LIMIT。
-        //
-        // 为什么这样就能「降池」：ExecutorManager 的线程数在 GlobalExecutors.<clinit>
-        // 里只建一次（固定 cpuOnlyPoolSize，本机 14），线程本身无法回收；但准入控制
-        // beforeTaskPoll() -> currentLimit() 每次任务轮询都会重算，所以把 NORMAL 的
-        // 上限压下来，就等于「只有 N 个 worker 能同时推进任务」，其余线程在
-        // MONITOR 上等待 —— 不占 CPU，效果等同于缩池，且随时可恢复。
-        if (profile == PROFILE_NORMAL && isForegroundActivityActive()) {
-            limit = Math.min(limit, Math.max(1, Math.min(FOREGROUND_LIMIT, workerPoolSize)));
-        }
-        return limit;
+        // Chunky's producer already owns the in-flight window. Keep the worker
+        // pool available to complete those chunks when post-GC space permits.
+        int pressure = heapPressure;
+        if (profile == PROFILE_CHUNKY && pressure == 2 && generationHeadroom) pressure = 1;
+        return pressureLimit(requested, workerPoolSize, profile == PROFILE_NORMAL,
+                foreground, framePressure, pressure);
     }
 
-    /**
-     * 玩家是否处于「前台活动」（移动 / 与服务端交互）。
-     *
-     * <p>数据源是 chunky-autogen 的 {@code PlayerChunkPriorityGuard.isForegroundActivityActive()}，
-     * 它已经综合了位移采样与交互时间窗，且是纯读的静态方法。用反射探测：
-     * 该 mod 不在时必须静默退化为 false（保持原行为），绝不能因为缺少它而抛错。</p>
-     */
-    private static boolean isForegroundActivityActive() {
-        Method method = ControlMethods.FOREGROUND_ACTIVE;
-        if (method == null) {
-            return false;
+    static boolean generationHeadroom(int retained, int heap, boolean previous) {
+        return heap < 3 && retained >= 0 && retained <= (previous ? 82 : 81);
+    }
+
+    static int pressureLimit(int requested, int pool, boolean gameplay, boolean moving, int frame, int heap) {
+        int limit = Math.min(requested, pool);
+        if (gameplay) {
+            if (moving) limit = Math.min(limit, FOREGROUND_LIMIT);
+            if (frame >= 3) limit = Math.min(limit, Math.max(2, pool / 4));
+            else if (frame == 2) limit = Math.min(limit, Math.max(2, pool / 2));
         }
-        return invokeBoolean(method);
+        // Let already running work drain. Retain spare workers for dependent tasks.
+        if (heap >= 3) limit = Math.min(limit, Math.max(2, pool / 4));
+        else if (heap == 2) limit = Math.min(limit, Math.max(2, pool / 2));
+        return Math.max(1, limit);
     }
 
     private static int normalAdaptiveLimit(int poolSize) {
@@ -378,7 +383,7 @@ public final class RuntimeLimiter {
                     Runtime runtime = Runtime.getRuntime();
                     long total = runtime.totalMemory();
                     long used = total - runtime.freeMemory();
-                    double heap = total <= 0L ? 0.0D : used / (double) total;
+                    double heap = used / (double) runtime.maxMemory();
                     double cpu = readSystemCpuLoad();
                     int previous = Math.min(normalAdaptiveLimit, pool);
                     int floor = Math.min(NORMAL_PRESSURE_FLOOR, pool);
@@ -429,11 +434,23 @@ public final class RuntimeLimiter {
 
     private static int noTickLoadLimitForProfile(int profile, int configuredLimit) {
         int configured = Math.max(1, configuredLimit);
-        return switch (profile) {
+        int requested = switch (profile) {
             case PROFILE_TELEPORT -> Math.min(configured, TELEPORT_NO_TICK_LOAD_LIMIT);
             case PROFILE_HYPERSPEED -> Math.min(configured, HYPERSPEED_NO_TICK_LOAD_LIMIT);
             default -> configured;
         };
+        return backgroundLoads(requested, profile == PROFILE_CHUNKY, framePressure, heapPressure, ingestBacklog);
+    }
+
+    // Limit speculative reads before they allocate NBT and light data. Never
+    // stall a worker that already owns a chunk-system lock or a player ticket.
+    static int backgroundLoads(int requested, boolean generation, int frame, int heap, boolean backlog) {
+        if (heap >= 3) return Math.min(requested, 2);
+        if (generation) return requested;
+        if (backlog && heap >= 2) return Math.min(requested, 2);
+        if (backlog || frame >= 3) return Math.min(requested, 4);
+        if (frame >= 2 || heap >= 2) return Math.min(requested, 8);
+        return requested;
     }
 
     private static void reportProfile(int profile) {
@@ -540,8 +557,14 @@ public final class RuntimeLimiter {
                 "local.plaincraftchunkyautogen.ChunkyRuntimeSafety", "teleportAdmissionPauseActive");
         private static final Method TWILIGHT_CLIENT_ACTIVE = findBooleanMethod(
                 "local.plaincraft.twilightteleportintent.TeleportStreamingPriorityGate", "active");
-        private static final Method CHUNKY_ACTIVE = findBooleanMethod(
-                "local.plaincraftchunkyautogen.AdaptiveChunkController", "hasActiveTasks");
+        private static final Method CHUNKY_ACTIVE = findGenerationPriority();
+        private static final Method INGEST_BACKLOG = findBooleanMethod(
+                "local.plaincraftchunkyautogen.VoxyIngestProgress", "backlogHigh");
+        private static Method findGenerationPriority() {
+            String controller = "local.plaincraftchunkyautogen.AdaptiveChunkController";
+            Method priority = findBooleanMethod(controller, "generationPriorityActive");
+            return priority != null ? priority : findBooleanMethod(controller, "hasActiveTasks");
+        }
         private static final Method HYPERSPEED_ACTIVE = findBooleanMethod(
                 "local.plaincraft.hyperspeed.CruiseState", "isCpuProtectionActive");
         /**
